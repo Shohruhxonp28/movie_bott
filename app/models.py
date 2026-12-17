@@ -17,6 +17,8 @@ class User(Base):
     last_active_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime, default=datetime.datetime.utcnow, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     referred_by: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    # Oxirgi yuborilgan VIP eslatmasi: 7, 3, 1 (kun qoldi) yoki 0 (tugadi)
+    vip_reminder_stage: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
 
     @property
     def is_vip(self) -> bool:

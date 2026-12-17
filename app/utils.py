@@ -1,5 +1,7 @@
+import asyncio
 import logging
 import re
+import time
 from typing import List, Optional, Any
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
@@ -9,11 +11,46 @@ from app.database import get_required_channels, get_user, has_join_request
 
 logger = logging.getLogger(__name__)
 
+_background_tasks: set = set()
+
+
+def fire_and_forget(coro) -> None:
+    """Muhim bo'lmagan DB yozuvlarini (hisoblagichlar) foydalanuvchini kuttirmasdan fonda bajaradi."""
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+
+    def _done(t: asyncio.Task):
+        _background_tasks.discard(t)
+        if not t.cancelled() and t.exception():
+            logger.error(f"Background task failed: {t.exception()}")
+    task.add_done_callback(_done)
+
+# Muvaffaqiyatli tekshiruv natijasini qisqa muddat eslab qolamiz:
+# har bir xabarda Telegram API ga N ta get_chat_member so'rovi yubormaslik uchun.
+_SUB_OK_TTL = 180
+_sub_ok_cache: dict = {}
+
+
 async def check_user_subscription(bot: Bot, user_id: int) -> bool:
     """
     Checks if a user is subscribed to all required channels, bots, and instagram accounts.
-    VIP users bypass this check automatically.
+    VIP users bypass this check automatically. Positive results are cached for a few minutes.
     """
+    from app.database import is_admin_user
+    if is_admin_user(user_id):
+        return True
+    ts = _sub_ok_cache.get(user_id)
+    if ts and time.monotonic() - ts < _SUB_OK_TTL:
+        return True
+    ok = await _check_user_subscription_uncached(bot, user_id)
+    if ok:
+        _sub_ok_cache[user_id] = time.monotonic()
+        if len(_sub_ok_cache) > 50000:
+            _sub_ok_cache.clear()
+    return ok
+
+
+async def _check_user_subscription_uncached(bot: Bot, user_id: int) -> bool:
     user = await get_user(user_id)
     if user and user.is_vip:
         return True
@@ -200,3 +237,55 @@ def extract_movie_title(caption: Optional[str]) -> Optional[str]:
                 return candidate
 
     return None
+
+
+# --- PRICE / CAPTION HELPERS ---
+def apply_discount(price: str, percent: int) -> Optional[str]:
+    """'50,000 UZS' + 20% -> '40,000 UZS'. Narxdan son topilmasa None qaytaradi."""
+    if not price:
+        return None
+    match = re.search(r'\d[\d\s,\.]*\d|\d', price)
+    if not match:
+        return None
+    value = int(re.sub(r'\D', '', match.group(0)))
+    percent = max(0, min(int(percent), 90))
+    new_value = value * (100 - percent) / 100
+    if value >= 10000:
+        new_value = round(new_value / 1000) * 1000  # minglikka yaxlitlash
+    return price[:match.start()] + f"{int(new_value):,}" + price[match.end():]
+
+
+def _normalize_url(url: str, default_prefix: str) -> str:
+    url = (url or "").strip()
+    if not url:
+        return ""
+    if url.startswith("@"):
+        return default_prefix + url[1:]
+    if not (url.startswith("http://") or url.startswith("https://")):
+        return "https://" + url
+    return url
+
+
+async def build_links_footer() -> str:
+    """Admin sozlaydigan Telegram kanal va Instagram havolalari."""
+    from app.database import get_setting
+    tg = _normalize_url(await get_setting("channel_link", "https://t.me/kinotimeuzbz"), "https://t.me/")
+    ig = _normalize_url(await get_setting("instagram_link", ""), "https://instagram.com/")
+    lines = []
+    if tg:
+        lines.append(f"📢 Telegram: {tg}")
+    if ig:
+        lines.append(f"📸 Instagram: {ig}")
+    return "\n".join(lines)
+
+
+async def build_movie_caption(movie) -> str:
+    caption = (
+        f"🎬 Kino: {movie.title}\n\n"
+        f"🆔 Kodi: {movie.movie_code}\n"
+        f"👁 Ko'rishlar: {movie.search_count or 0} marta"
+    )
+    footer = await build_links_footer()
+    if footer:
+        caption += "\n\n" + footer
+    return caption[:1024]

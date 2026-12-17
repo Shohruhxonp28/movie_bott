@@ -23,7 +23,8 @@ from app.database import (
     is_admin_db, add_admin_user, delete_admin_user, get_all_admins,
     replace_series_episode_file, delete_series_episode, toggle_movie_vip,
     toggle_series_vip, get_user_ids_by_target, get_top_10_movies, update_series_link,
-    get_movies_search_stats, get_series_search_stats, set_user_active, set_user_inactive
+    get_movies_search_stats, get_series_search_stats, set_user_active, set_user_inactive,
+    is_admin_user, set_movie_views, bulk_set_users_active
 )
 from app.keyboards import (
     get_admin_panel, get_admin_channels_keyboard, get_admin_movies_keyboard,
@@ -35,28 +36,49 @@ from app.keyboards import (
     get_admin_season_episodes_keyboard, get_admin_episode_detail_keyboard,
     get_admin_manage_admins_keyboard, get_admin_edit_texts_keyboard,
     get_broadcast_target_keyboard, get_admin_stats_menu_keyboard,
-    get_admin_movie_stats_keyboard, get_admin_series_stats_keyboard
+    get_admin_movie_stats_keyboard, get_admin_series_stats_keyboard,
+    get_share_keyboard, get_confirm_delete_movie_keyboard, get_main_keyboard, ADMIN_PANEL_BUTTON
 )
 
 logger = logging.getLogger(__name__)
 admin_router = Router()
 
 def is_admin(message: Message) -> bool:
-    return message.from_user.id in ADMIN_IDS or is_admin_db(message.from_user.id)
+    # MUHIM: avval bu yerda async funksiya await qilinmasdan chaqirilgan va
+    # coroutine har doim True bo'lgani uchun HAR BIR foydalanuvchi admin hisoblanardi.
+    return bool(message.from_user) and is_admin_user(message.from_user.id)
 
 def is_admin_callback(callback: CallbackQuery) -> bool:
-    return callback.from_user.id in ADMIN_IDS or is_admin_db(callback.from_user.id)
+    return is_admin_user(callback.from_user.id)
+
+
+async def reply_or_edit(callback: CallbackQuery, text: str, reply_markup=None):
+    """Xabar matnli bo'lsa tahrirlaydi, video/rasm bo'lsa (kino ostidagi tugmalar) yangi xabar yuboradi."""
+    if callback.message and callback.message.text:
+        try:
+            await callback.message.edit_text(text, reply_markup=reply_markup)
+            return
+        except TelegramBadRequest:
+            pass
+    await callback.message.answer(text, reply_markup=reply_markup)
 
 @admin_router.callback_query(F.data == "noop")
 async def admin_noop(callback: CallbackQuery):
     await callback.answer()
 
+@admin_router.message(F.text == ADMIN_PANEL_BUTTON)
 @admin_router.message(Command("admin"))
 async def admin_start(message: Message, state: FSMContext):
     if not is_admin(message):
         return
     await state.clear()
     await message.answer("🛠️ Admin panelga xush kelibsiz. Amalni tanlang:", reply_markup=get_admin_panel())
+
+@admin_router.message(Command("cancel"), StateFilter("*"))
+async def cancel_any_state(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("❌ Amal bekor qilindi.", reply_markup=get_main_keyboard(is_admin(message)))
+
 
 @admin_router.callback_query(F.data == "admin_back")
 async def back_to_admin(callback: CallbackQuery, state: FSMContext):
@@ -399,8 +421,16 @@ async def broadcast_confirm_prompt(message: Message, state: FSMContext):
         reply_markup=get_broadcast_confirm_keyboard()
     )
 
+_broadcast_running = False
+
+# Telegram cheklovi: botdan ~30 ta xabar/soniya. Xavfsiz chegarada 25 ta/soniya yuboramiz.
+BROADCAST_RATE_PER_SEC = 25
+BROADCAST_CONCURRENCY = 20
+
+
 @admin_router.callback_query(F.data == "admin_confirm_broadcast")
 async def start_broadcast(callback: CallbackQuery, state: FSMContext, bot: Bot):
+    global _broadcast_running
     if not is_admin_callback(callback):
         return
     data = await state.get_data()
@@ -412,74 +442,123 @@ async def start_broadcast(callback: CallbackQuery, state: FSMContext, bot: Bot):
         await callback.answer("❌ Reklama tafsilotlari topilmadi. Qayta urinib ko'ring.", show_alert=True)
         await state.clear()
         return
-        
-    await callback.answer("🚀 Reklama yuborilmoqda...")
-    await callback.message.edit_text("📤 Yuborish jarayoni boshlandi...")
-    
-    user_ids = await get_user_ids_by_target(target)
-    
-    success_count = 0
-    fail_count = 0
-    
+    if _broadcast_running:
+        await callback.answer("⏳ Boshqa reklama hali yuborilmoqda. Tugashini kuting.", show_alert=True)
+        return
+
     btn_text = data.get("broadcast_btn_text")
     btn_url = data.get("broadcast_btn_url")
-    
     reply_markup = None
     if btn_text and btn_url:
         from aiogram.utils.keyboard import InlineKeyboardBuilder
         builder = InlineKeyboardBuilder()
         builder.button(text=btn_text, url=btn_url)
         reply_markup = builder.as_markup()
-    
-    for uid in user_ids:
-        try:
-            await bot.copy_message(
-                chat_id=uid, 
-                from_chat_id=chat_id, 
-                message_id=msg_id,
-                reply_markup=reply_markup
-            )
-            success_count += 1
-            await set_user_active(uid)
-        except TelegramRetryAfter as e:
-            await asyncio.sleep(e.retry_after)
-            try:
-                await bot.copy_message(
-                    chat_id=uid, 
-                    from_chat_id=chat_id, 
-                    message_id=msg_id,
-                    reply_markup=reply_markup
-                )
-                success_count += 1
-                await set_user_active(uid)
-            except Exception:
-                fail_count += 1
-                await set_user_inactive(uid)
-        except (TelegramForbiddenError, Exception) as e:
-            fail_count += 1
-            err_msg = str(e).lower()
-            if "blocked" in err_msg or "deactivated" in err_msg or "not found" in err_msg or "forbidden" in err_msg:
-                await set_user_inactive(uid)
-                
-        # Small delay to respect Telegram rate limits
-        await asyncio.sleep(0.035)
-            
-    target_titles = {
-        "all": "Barcha foydalanuvchilar",
-        "vip": "Faqat VIP foydalanuvchilar",
-        "oddiy": "Faqat Oddiy foydalanuvchilar"
-    }
-    t_title = target_titles.get(target, "Barcha foydalanuvchilar")
-            
+
     await state.clear()
-    await callback.message.answer(
-        f"📢 **Reklama yuborish yakunlandi**\n\n"
-        f"🎯 Auditoriya: {t_title}\n"
-        f"👥 Maqsadli foydalanuvchilar: {len(user_ids)} ta\n"
-        f"✅ Muvaffaqiyatli yuborilganlar: {success_count} ta\n"
-        f"❌ Yuborilmaganlar (botni bloklaganlar/xatolik): {fail_count} ta",
-        reply_markup=get_admin_panel()
-    )
+    await callback.answer("🚀 Reklama yuborilmoqda...")
+    try:
+        await callback.message.edit_text("📤 Yuborish jarayoni boshlandi... Bot ishlashda davom etadi, natija shu yerga yuboriladi.")
+    except TelegramBadRequest:
+        pass
+
+    # Reklama fonda yuboriladi: admin va boshqa foydalanuvchilar uchun bot qotib qolmaydi
+    _broadcast_running = True
+    from app.utils import fire_and_forget
+    fire_and_forget(_run_broadcast(bot, callback.message, chat_id, msg_id, target, reply_markup))
+
+
+async def _run_broadcast(bot: Bot, status_message: Message, from_chat_id: int, msg_id: int, target: str, reply_markup):
+    global _broadcast_running
+    try:
+        user_ids = await get_user_ids_by_target(target)
+        total = len(user_ids)
+        success_ids: list = []
+        dead_ids: list = []
+        failed = 0
+        semaphore = asyncio.Semaphore(BROADCAST_CONCURRENCY)
+        interval = 1.0 / BROADCAST_RATE_PER_SEC
+        started = asyncio.get_event_loop().time()
+
+        async def send_one(uid: int):
+            nonlocal failed
+            async with semaphore:
+                for attempt in range(3):
+                    try:
+                        await bot.copy_message(
+                            chat_id=uid,
+                            from_chat_id=from_chat_id,
+                            message_id=msg_id,
+                            reply_markup=reply_markup
+                        )
+                        success_ids.append(uid)
+                        return
+                    except TelegramRetryAfter as e:
+                        await asyncio.sleep(e.retry_after + 0.5)
+                    except TelegramForbiddenError:
+                        dead_ids.append(uid)
+                        return
+                    except TelegramBadRequest as e:
+                        err = str(e).lower()
+                        if "chat not found" in err or "deactivated" in err or "blocked" in err:
+                            dead_ids.append(uid)
+                        else:
+                            failed += 1
+                        return
+                    except Exception as e:
+                        if attempt == 2:
+                            logger.error(f"Broadcast to {uid} failed: {e}")
+                            failed += 1
+                            return
+                        await asyncio.sleep(1)
+                failed += 1
+
+        tasks = []
+        last_progress = started
+        for idx, uid in enumerate(user_ids, 1):
+            tasks.append(asyncio.create_task(send_one(uid)))
+            await asyncio.sleep(interval)  # tezlikni cheklash
+            now = asyncio.get_event_loop().time()
+            if now - last_progress > 15:
+                last_progress = now
+                try:
+                    await status_message.edit_text(
+                        f"📤 Yuborilmoqda... {idx}/{total}\n"
+                        f"✅ {len(success_ids)}  ❌ {len(dead_ids) + failed}"
+                    )
+                except Exception:
+                    pass
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        # Holatlarni bitta so'rov bilan yangilaymiz (har bir foydalanuvchi uchun alohida emas)
+        await bulk_set_users_active(dead_ids, False)
+
+        elapsed = int(asyncio.get_event_loop().time() - started)
+        target_titles = {
+            "all": "Barcha foydalanuvchilar",
+            "vip": "Faqat VIP foydalanuvchilar",
+            "oddiy": "Faqat Oddiy foydalanuvchilar"
+        }
+        t_title = target_titles.get(target, "Barcha foydalanuvchilar")
+        await status_message.answer(
+            f"📢 **Reklama yuborish yakunlandi**\n\n"
+            f"🎯 Auditoriya: {t_title}\n"
+            f"👥 Maqsadli foydalanuvchilar: {total} ta\n"
+            f"✅ Muvaffaqiyatli yuborilganlar: {len(success_ids)} ta\n"
+            f"🚫 Botni bloklaganlar: {len(dead_ids)} ta\n"
+            f"❌ Boshqa xatoliklar: {failed} ta\n"
+            f"⏱ Sarflangan vaqt: {elapsed // 60} daq {elapsed % 60} son",
+            reply_markup=get_admin_panel()
+        )
+    except Exception as e:
+        logger.exception("Broadcast crashed")
+        try:
+            await status_message.answer(f"❌ Reklama yuborishda xatolik: {e}")
+        except Exception:
+            pass
+    finally:
+        _broadcast_running = False
 
 # --- ADD MOVIE (CONCURRENCY & FLOOD PROTECTED) ---
 _storage_forward_lock = asyncio.Lock()
@@ -729,11 +808,12 @@ async def admin_movie_detail(callback: CallbackQuery):
         return
         
     vip_status = "Ha ⭐" if movie.is_vip else "Yo'q"
-    await callback.message.edit_text(
+    await reply_or_edit(
+        callback,
         f"🎬 **Kino tafsilotlari**\n\n"
         f"🆔 Kodi: `{movie.movie_code}`\n"
         f"📌 Nomi: {movie.title}\n"
-        f"👁️ Qidiruvlar soni: {movie.search_count}\n"
+        f"👁️ Ko'rishlar soni: {movie.search_count}\n"
         f"⭐ VIP: {vip_status}",
         reply_markup=get_movie_detail_keyboard(code, is_vip=movie.is_vip)
     )
@@ -755,7 +835,7 @@ async def admin_toggle_movie_vip_handler(callback: CallbackQuery):
         f"🎬 **Kino tafsilotlari**\n\n"
         f"🆔 Kodi: `{movie.movie_code}`\n"
         f"📌 Nomi: {movie.title}\n"
-        f"👁️ Qidiruvlar soni: {movie.search_count}\n"
+        f"👁️ Ko'rishlar soni: {movie.search_count}\n"
         f"⭐ VIP: {vip_status}",
         reply_markup=get_movie_detail_keyboard(code, is_vip=movie.is_vip)
     )
@@ -788,7 +868,7 @@ async def admin_rename_movie_prompt(callback: CallbackQuery, state: FSMContext):
     code = int(callback.data.replace("admin_rename_movie_", ""))
     await state.set_state(AdminState.waiting_for_rename_movie)
     await state.update_data(edit_movie_code=code)
-    await callback.message.edit_text("✏️ Iltimos, kino uchun yangi nom yuboring:")
+    await reply_or_edit(callback, f"✏️ Kino [{code}] uchun yangi nom yuboring:\n(Bekor qilish: /cancel)")
     await callback.answer()
 
 @admin_router.message(AdminState.waiting_for_rename_movie)
@@ -813,7 +893,7 @@ async def admin_replace_movie_prompt(callback: CallbackQuery, state: FSMContext)
     code = int(callback.data.replace("admin_replace_movie_", ""))
     await state.set_state(AdminState.waiting_for_replace_movie_file)
     await state.update_data(edit_movie_code=code)
-    await callback.message.edit_text("🔄 Iltimos, yangi kino faylini yuboring:")
+    await reply_or_edit(callback, f"🔄 Kino [{code}] uchun yangi faylni yuboring:\n(Bekor qilish: /cancel)")
     await callback.answer()
 
 @admin_router.message(AdminState.waiting_for_replace_movie_file)
@@ -868,9 +948,123 @@ async def admin_delete_movie_action(callback: CallbackQuery):
     success = await delete_movie(code)
     if success:
         await callback.answer("✅ Kino o'chirildi.")
-        await callback.message.edit_text("✅ Kino muvaffaqiyatli o'chirildi.", reply_markup=get_admin_panel())
+        if callback.message and not callback.message.text:
+            # Kino ostidan o'chirildi: tugmalarni olib tashlaymiz
+            try:
+                await callback.message.edit_reply_markup(reply_markup=None)
+            except TelegramBadRequest:
+                pass
+        await reply_or_edit(callback, f"✅ Kino [{code}] muvaffaqiyatli o'chirildi.", reply_markup=get_admin_panel())
     else:
         await callback.answer("❌ Kinoni o'chirishda xatolik.", show_alert=True)
+
+# --- QUICK ADMIN ACTIONS UNDER A MOVIE (kino ostidagi tugmalar) ---
+async def _refresh_movie_admin_markup(callback: CallbackQuery, bot: Bot, code: int):
+    movie = await get_movie_by_code(code)
+    if not movie or not callback.message:
+        return
+    me = await bot.me()
+    try:
+        await callback.message.edit_reply_markup(
+            reply_markup=get_share_keyboard(me.username, code, is_admin=True, is_vip=movie.is_vip)
+        )
+    except TelegramBadRequest:
+        pass
+
+
+@admin_router.callback_query(F.data.startswith("admin_quick_vip_"))
+async def admin_quick_toggle_vip(callback: CallbackQuery, bot: Bot):
+    if not is_admin_callback(callback):
+        await callback.answer()
+        return
+    code = int(callback.data.replace("admin_quick_vip_", ""))
+    new_status = await toggle_movie_vip(code)
+    if new_status is None:
+        await callback.answer("❌ Kino topilmadi.", show_alert=True)
+        return
+    await _refresh_movie_admin_markup(callback, bot, code)
+    await callback.answer("⭐ Kino VIP qilindi" if new_status else "🔓 Kino VIP'dan chiqarildi", show_alert=True)
+
+
+@admin_router.callback_query(F.data.startswith("admin_set_views_"))
+async def admin_set_views_prompt(callback: CallbackQuery, state: FSMContext):
+    if not is_admin_callback(callback):
+        await callback.answer()
+        return
+    code = int(callback.data.replace("admin_set_views_", ""))
+    movie = await get_movie_by_code(code)
+    if not movie:
+        await callback.answer("❌ Kino topilmadi.", show_alert=True)
+        return
+    await state.set_state(AdminState.waiting_for_movie_views)
+    await state.update_data(edit_movie_code=code)
+    await callback.message.answer(
+        f"👁 **{movie.title}** [{code}]\n"
+        f"Hozirgi ko'rishlar soni: **{movie.search_count or 0}**\n\n"
+        "Yangi sonni yuboring (masalan: 1500).\n"
+        "Qo'shish uchun `+500`, kamaytirish uchun `-100` ko'rinishida yuboring.\n"
+        "(Bekor qilish: /cancel)"
+    )
+    await callback.answer()
+
+
+@admin_router.message(AdminState.waiting_for_movie_views)
+async def admin_set_views_save(message: Message, state: FSMContext):
+    if not is_admin(message):
+        return
+    text = (message.text or "").strip().replace(" ", "")
+    if text.lower() in ("/cancel", "bekor"):
+        await state.clear()
+        await message.answer("❌ Bekor qilindi.")
+        return
+    data = await state.get_data()
+    code = data.get("edit_movie_code")
+    movie = await get_movie_by_code(code) if code else None
+    if not movie:
+        await state.clear()
+        await message.answer("❌ Kino topilmadi.")
+        return
+    try:
+        if text[:1] in "+-" and text[1:].isdigit():
+            new_views = (movie.search_count or 0) + int(text)
+        elif text.isdigit():
+            new_views = int(text)
+        else:
+            raise ValueError
+    except ValueError:
+        await message.answer("❌ Iltimos, faqat son yuboring (masalan: 1500, +500 yoki -100):")
+        return
+    new_views = max(0, new_views)
+    await set_movie_views(code, new_views)
+    await state.clear()
+    await message.answer(f"✅ **{movie.title}** [{code}] ko'rishlar soni: **{new_views}** ga o'zgartirildi.")
+
+
+@admin_router.callback_query(F.data.startswith("admin_ask_delete_movie_"))
+async def admin_ask_delete_movie(callback: CallbackQuery):
+    if not is_admin_callback(callback):
+        await callback.answer()
+        return
+    code = int(callback.data.replace("admin_ask_delete_movie_", ""))
+    movie = await get_movie_by_code(code)
+    if not movie:
+        await callback.answer("❌ Kino topilmadi.", show_alert=True)
+        return
+    await callback.message.answer(
+        f"🗑️ **{movie.title}** [{code}] kinosini o'chirishni tasdiqlaysizmi?",
+        reply_markup=get_confirm_delete_movie_keyboard(code)
+    )
+    await callback.answer()
+
+
+@admin_router.callback_query(F.data == "admin_cancel_inline")
+async def admin_cancel_inline(callback: CallbackQuery):
+    try:
+        await callback.message.delete()
+    except TelegramBadRequest:
+        pass
+    await callback.answer("Bekor qilindi")
+
 
 # --- VIP APPROVAL SYSTEM ---
 @admin_router.callback_query(F.data.startswith("approve_vip_"))

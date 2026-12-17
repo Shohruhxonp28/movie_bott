@@ -1,10 +1,14 @@
 import urllib.parse
 from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder, ReplyKeyboardBuilder
-from typing import List
+from typing import List, Optional, Any
 from app.models import Movie, RequiredChannel, Series, User, VipPlan
 
-def get_main_keyboard() -> ReplyKeyboardMarkup:
+ADMIN_PANEL_BUTTON = "🛠 Admin panel"
+
+
+def get_main_keyboard(is_admin: bool = False) -> ReplyKeyboardMarkup:
+    """Asosiy menyu. Admin tugmasi faqat adminlarga ko'rsatiladi."""
     builder = ReplyKeyboardBuilder()
     builder.add(KeyboardButton(text="🎬 Kinolar"))
     builder.add(KeyboardButton(text="📺 Seriallar"))
@@ -12,8 +16,33 @@ def get_main_keyboard() -> ReplyKeyboardMarkup:
     builder.add(KeyboardButton(text="👤 Profil"))
     builder.add(KeyboardButton(text="👥 Referal"))
     builder.add(KeyboardButton(text="ℹ️ Yordam"))
-    builder.adjust(2, 2, 2)
+    if is_admin:
+        builder.add(KeyboardButton(text=ADMIN_PANEL_BUTTON))
+        builder.adjust(2, 2, 2, 1)
+    else:
+        builder.adjust(2, 2, 2)
     return builder.as_markup(resize_keyboard=True)
+
+
+def add_pagination(builder: InlineKeyboardBuilder, prefix: str, page: int, total_pages: int) -> None:
+    """Sahifalash: Oldingi / sahifa / Keyingi + Boshiga / Oxiriga tugmalari."""
+    total_pages = max(1, total_pages)
+    nav_buttons = []
+    if page > 1:
+        nav_buttons.append(InlineKeyboardButton(text="⬅️ Oldingi", callback_data=f"{prefix}{page-1}"))
+    else:
+        nav_buttons.append(InlineKeyboardButton(text="◀️", callback_data="noop"))
+    nav_buttons.append(InlineKeyboardButton(text=f"📄 {page}/{total_pages}", callback_data="noop"))
+    if page < total_pages:
+        nav_buttons.append(InlineKeyboardButton(text="Keyingi ➡️", callback_data=f"{prefix}{page+1}"))
+    else:
+        nav_buttons.append(InlineKeyboardButton(text="▶️", callback_data="noop"))
+    builder.row(*nav_buttons)
+    if total_pages > 1:
+        builder.row(
+            InlineKeyboardButton(text="⏮ Boshiga", callback_data=f"{prefix}1" if page > 1 else "noop"),
+            InlineKeyboardButton(text="Oxiriga ⏭", callback_data=f"{prefix}{total_pages}" if page < total_pages else "noop"),
+        )
 
 def get_join_channels_keyboard(channels: List[RequiredChannel], user_id: Optional[int] = None) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
@@ -90,11 +119,30 @@ def get_vip_plans_keyboard() -> InlineKeyboardMarkup:
     builder.row(InlineKeyboardButton(text="🔙 Orqaga", callback_data="vip_back"))
     return builder.as_markup()
 
-def get_share_keyboard(bot_username: str, movie_code: int) -> InlineKeyboardMarkup:
+def get_share_keyboard(bot_username: str, movie_code: int, is_admin: bool = False, is_vip: bool = False) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     share_url = f"https://t.me/{bot_username}?start=movie_{movie_code}"
-    builder.button(text="📤 Ulashish", url=f"https://t.me/share/url?url={share_url}")
+    builder.row(InlineKeyboardButton(text="📤 Ulashish", url=f"https://t.me/share/url?url={share_url}"))
+    if is_admin:
+        add_movie_admin_buttons(builder, movie_code, is_vip)
     return builder.as_markup()
+
+
+def add_movie_admin_buttons(builder: InlineKeyboardBuilder, code: int, is_vip: bool = False) -> None:
+    """Kino ostidagi admin boshqaruv tugmalari (faqat adminlarga ko'rinadi)."""
+    vip_text = "🔓 VIP'dan chiqarish" if is_vip else "⭐ VIP qilish"
+    builder.row(
+        InlineKeyboardButton(text="✏️ Nomini o'zgartirish", callback_data=f"admin_rename_movie_{code}"),
+        InlineKeyboardButton(text=vip_text, callback_data=f"admin_quick_vip_{code}"),
+    )
+    builder.row(
+        InlineKeyboardButton(text="👁 Ko'rishlar soni", callback_data=f"admin_set_views_{code}"),
+        InlineKeyboardButton(text="🔄 Faylni almashtirish", callback_data=f"admin_replace_movie_{code}"),
+    )
+    builder.row(
+        InlineKeyboardButton(text="⚙️ Batafsil", callback_data=f"admin_movie_detail_{code}"),
+        InlineKeyboardButton(text="🗑️ O'chirish", callback_data=f"admin_ask_delete_movie_{code}"),
+    )
 
 def get_share_series_keyboard(bot_username: str, series_code: int) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
@@ -112,20 +160,7 @@ def get_movie_list_keyboard(items: List[Any], page: int, total_pages: int) -> In
         else:
             builder.row(InlineKeyboardButton(text=f"📺 {item.title}{is_vip_badge} [{item.series_code}]", callback_data=f"view_series_user_{item.series_code}"))
     
-    nav_buttons = []
-    if page > 1:
-        nav_buttons.append(InlineKeyboardButton(text="⬅️ Oldingi", callback_data=f"movie_page_{page-1}"))
-    else:
-        nav_buttons.append(InlineKeyboardButton(text="◀️", callback_data="noop"))
-        
-    nav_buttons.append(InlineKeyboardButton(text=f"📄 {page}/{max(1, total_pages)}", callback_data="noop"))
-    
-    if page < total_pages:
-        nav_buttons.append(InlineKeyboardButton(text="Keyingi ➡️", callback_data=f"movie_page_{page+1}"))
-    else:
-        nav_buttons.append(InlineKeyboardButton(text="▶️", callback_data="noop"))
-        
-    builder.row(*nav_buttons)
+    add_pagination(builder, "movie_page_", page, total_pages)
     builder.row(InlineKeyboardButton(text="❌ Yopish", callback_data="close_movies"))
     return builder.as_markup()
 
@@ -187,20 +222,7 @@ def get_admin_movies_keyboard(movies: List[Movie], page: int, total_pages: int) 
         is_vip_badge = " ⭐" if movie.is_vip else ""
         builder.row(InlineKeyboardButton(text=f"🎬 {movie.title}{is_vip_badge} [{movie.movie_code}]", callback_data=f"admin_movie_detail_{movie.movie_code}"))
         
-    nav_buttons = []
-    if page > 1:
-        nav_buttons.append(InlineKeyboardButton(text="⬅️ Oldingi", callback_data=f"admin_movies_page_{page-1}"))
-    else:
-        nav_buttons.append(InlineKeyboardButton(text="◀️", callback_data="noop"))
-        
-    nav_buttons.append(InlineKeyboardButton(text=f"📄 {page}/{max(1, total_pages)}", callback_data="noop"))
-    
-    if page < total_pages:
-        nav_buttons.append(InlineKeyboardButton(text="Keyingi ➡️", callback_data=f"admin_movies_page_{page+1}"))
-    else:
-        nav_buttons.append(InlineKeyboardButton(text="▶️", callback_data="noop"))
-        
-    builder.row(*nav_buttons)
+    add_pagination(builder, "admin_movies_page_", page, total_pages)
     builder.row(InlineKeyboardButton(text="🔙 Orqaga", callback_data="admin_back"))
     return builder.as_markup()
 
@@ -213,12 +235,13 @@ def get_movie_detail_keyboard(code: int, is_vip: bool = False) -> InlineKeyboard
     vip_text = "🔓 VIP'dan chiqarish" if is_vip else "⭐ VIP qilish"
     builder.row(
         InlineKeyboardButton(text=vip_text, callback_data=f"admin_toggle_movie_vip_{code}"),
-        InlineKeyboardButton(text="🗑️ O'chirish", callback_data=f"admin_delete_movie_{code}")
+        InlineKeyboardButton(text="🗑️ O'chirish", callback_data=f"admin_ask_delete_movie_{code}")
     )
     builder.row(
         InlineKeyboardButton(text="🔄 Faylni almashtirish", callback_data=f"admin_replace_movie_{code}"),
-        InlineKeyboardButton(text="🔙 Ro'yxatga qaytish", callback_data="admin_movies_page_1")
+        InlineKeyboardButton(text="👁 Ko'rishlar soni", callback_data=f"admin_set_views_{code}")
     )
+    builder.row(InlineKeyboardButton(text="🔙 Ro'yxatga qaytish", callback_data="admin_movies_page_1"))
     return builder.as_markup()
 
 def get_broadcast_target_keyboard() -> InlineKeyboardMarkup:
@@ -307,21 +330,7 @@ def get_admin_series_keyboard(series: List[Series], page: int, total_pages: int)
         is_vip_badge = " ⭐" if s.is_vip else ""
         builder.row(InlineKeyboardButton(text=f"📺 {s.title}{is_vip_badge} [{s.series_code}]", callback_data=f"admin_series_detail_{s.series_code}"))
     
-    nav_buttons = []
-    if page > 1:
-        nav_buttons.append(InlineKeyboardButton(text="⬅️ Oldingi", callback_data=f"admin_series_page_{page-1}"))
-    else:
-        nav_buttons.append(InlineKeyboardButton(text="◀️", callback_data="noop"))
-        
-    nav_buttons.append(InlineKeyboardButton(text=f"📄 {page}/{max(1, total_pages)}", callback_data="noop"))
-    
-    if page < total_pages:
-        nav_buttons.append(InlineKeyboardButton(text="Keyingi ➡️", callback_data=f"admin_series_page_{page+1}"))
-    else:
-        nav_buttons.append(InlineKeyboardButton(text="▶️", callback_data="noop"))
-        
-    if nav_buttons:
-        builder.row(*nav_buttons)
+    add_pagination(builder, "admin_series_page_", page, total_pages)
         
     builder.row(InlineKeyboardButton(text="🔙 Orqaga", callback_data="admin_back"))
     return builder.as_markup()
@@ -448,6 +457,9 @@ def get_admin_edit_texts_keyboard() -> InlineKeyboardMarkup:
     builder.row(InlineKeyboardButton(text="🏠 Start xabari", callback_data="admin_edit_text_start_message"))
     builder.row(InlineKeyboardButton(text="ℹ️ Yordam xabari", callback_data="admin_edit_text_help_message"))
     builder.row(InlineKeyboardButton(text="⭐ VIP xabari", callback_data="admin_edit_text_vip_message"))
+    builder.row(InlineKeyboardButton(text="📢 Telegram kanal havolasi", callback_data="admin_edit_text_channel_link"))
+    builder.row(InlineKeyboardButton(text="📸 Instagram havolasi", callback_data="admin_edit_text_instagram_link"))
+    builder.row(InlineKeyboardButton(text="💸 VIP uzaytirish chegirmasi (%)", callback_data="admin_edit_text_vip_renew_discount"))
     builder.row(InlineKeyboardButton(text="🔙 Orqaga", callback_data="admin_back"))
     return builder.as_markup()
 
@@ -458,20 +470,7 @@ def get_series_list_keyboard(items: List[Series], page: int, total_pages: int) -
         is_vip_badge = " ⭐" if getattr(item, "is_vip", False) else ""
         builder.row(InlineKeyboardButton(text=f"📺 {item.title}{is_vip_badge} [{item.series_code}]", callback_data=f"view_series_user_{item.series_code}"))
     
-    nav_buttons = []
-    if page > 1:
-        nav_buttons.append(InlineKeyboardButton(text="⬅️ Oldingi", callback_data=f"series_page_{page-1}"))
-    else:
-        nav_buttons.append(InlineKeyboardButton(text="◀️", callback_data="noop"))
-        
-    nav_buttons.append(InlineKeyboardButton(text=f"📄 {page}/{max(1, total_pages)}", callback_data="noop"))
-    
-    if page < total_pages:
-        nav_buttons.append(InlineKeyboardButton(text="Keyingi ➡️", callback_data=f"series_page_{page+1}"))
-    else:
-        nav_buttons.append(InlineKeyboardButton(text="▶️", callback_data="noop"))
-        
-    builder.row(*nav_buttons)
+    add_pagination(builder, "series_page_", page, total_pages)
     builder.row(InlineKeyboardButton(text="❌ Yopish", callback_data="close_movies"))
     return builder.as_markup()
 
@@ -495,20 +494,7 @@ def get_admin_movie_stats_keyboard(movies: List[Movie], page: int, total_pages: 
             )
         )
         
-    nav_buttons = []
-    if page > 1:
-        nav_buttons.append(InlineKeyboardButton(text="⬅️ Oldingi", callback_data=f"admin_movie_stats_page_{page-1}"))
-    else:
-        nav_buttons.append(InlineKeyboardButton(text="◀️", callback_data="noop"))
-        
-    nav_buttons.append(InlineKeyboardButton(text=f"📄 {page}/{max(1, total_pages)}", callback_data="noop"))
-    
-    if page < total_pages:
-        nav_buttons.append(InlineKeyboardButton(text="Keyingi ➡️", callback_data=f"admin_movie_stats_page_{page+1}"))
-    else:
-        nav_buttons.append(InlineKeyboardButton(text="▶️", callback_data="noop"))
-        
-    builder.row(*nav_buttons)
+    add_pagination(builder, "admin_movie_stats_page_", page, total_pages)
     builder.row(InlineKeyboardButton(text="🔙 Statistikaga qaytish", callback_data="admin_stats"))
     return builder.as_markup()
 
@@ -523,20 +509,7 @@ def get_admin_series_stats_keyboard(series: List[Series], page: int, total_pages
             )
         )
         
-    nav_buttons = []
-    if page > 1:
-        nav_buttons.append(InlineKeyboardButton(text="⬅️ Oldingi", callback_data=f"admin_series_stats_page_{page-1}"))
-    else:
-        nav_buttons.append(InlineKeyboardButton(text="◀️", callback_data="noop"))
-        
-    nav_buttons.append(InlineKeyboardButton(text=f"📄 {page}/{max(1, total_pages)}", callback_data="noop"))
-    
-    if page < total_pages:
-        nav_buttons.append(InlineKeyboardButton(text="Keyingi ➡️", callback_data=f"admin_series_stats_page_{page+1}"))
-    else:
-        nav_buttons.append(InlineKeyboardButton(text="▶️", callback_data="noop"))
-        
-    builder.row(*nav_buttons)
+    add_pagination(builder, "admin_series_stats_page_", page, total_pages)
     builder.row(InlineKeyboardButton(text="🔙 Statistikaga qaytish", callback_data="admin_stats"))
     return builder.as_markup()
 
@@ -558,4 +531,27 @@ def get_profile_keyboard(is_vip: bool) -> InlineKeyboardMarkup:
         builder.button(text="⭐ VIP sotib olish", callback_data="buy_vip")
     builder.button(text="👥 Referal bo'limi", callback_data="open_referral_menu")
     builder.adjust(1)
+    return builder.as_markup()
+
+
+def get_confirm_delete_movie_keyboard(code: int) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.row(
+        InlineKeyboardButton(text="✅ Ha, o'chirish", callback_data=f"admin_delete_movie_{code}"),
+        InlineKeyboardButton(text="❌ Yo'q", callback_data="admin_cancel_inline"),
+    )
+    return builder.as_markup()
+
+
+def get_vip_renew_keyboard(plans: List[VipPlan], discount_percent: int) -> InlineKeyboardMarkup:
+    """VIP muddati tugayotganlarga chegirmali uzaytirish tugmalari."""
+    from app.utils import apply_discount
+    builder = InlineKeyboardBuilder()
+    for plan in plans:
+        new_price = apply_discount(plan.price, discount_percent)
+        if new_price and discount_percent > 0:
+            label = f"⭐ {plan.name}: {new_price} (−{discount_percent}%)"
+        else:
+            label = f"⭐ {plan.name} ({plan.price})"
+        builder.row(InlineKeyboardButton(text=label, callback_data=f"vip_renew_{plan.id}"))
     return builder.as_markup()

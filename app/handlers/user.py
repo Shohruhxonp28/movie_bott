@@ -9,7 +9,8 @@ from app.database import (
     get_setting, search_movies_db, increment_search_count, get_user,
     get_series_by_code, search_series_db, increment_series_search_count, get_vip_plans,
     get_combined_catalog, increment_daily_search, get_all_series, get_series_count,
-    add_join_request, set_user_inactive, add_referral, get_referral_count, add_vip_days
+    add_join_request, set_user_inactive, add_referral, get_referral_count, add_vip_days,
+    is_admin_user
 )
 from app.keyboards import (
     get_main_keyboard, get_join_channels_keyboard,
@@ -17,7 +18,7 @@ from app.keyboards import (
     get_user_vip_plans_keyboard, get_referral_keyboard, get_profile_keyboard, get_series_seasons_keyboard,
     get_series_season_episodes_keyboard, get_series_list_keyboard
 )
-from app.utils import check_user_subscription, search_items_fuzzy
+from app.utils import check_user_subscription, search_items_fuzzy, build_movie_caption, fire_and_forget
 
 logger = logging.getLogger(__name__)
 user_router = Router()
@@ -45,18 +46,19 @@ async def send_movie_to_user(bot: Bot, chat_id: int, movie, bot_username: str, u
         )
         return
 
-    caption = (
-        f"🎬 Kino: {movie.title}\n\n"
-        f"🆔 Kodi: {movie.movie_code}"
-    )
-    await increment_search_count(movie.movie_code)
-    
+    admin = is_admin_user(chat_id)
+    if not admin:
+        # Ko'rishlar sonini oshiramiz (admin ko'rishi hisobga olinmaydi)
+        movie.search_count = (movie.search_count or 0) + 1
+        fire_and_forget(increment_search_count(movie.movie_code))
+    caption = await build_movie_caption(movie)
+
     await bot.copy_message(
         chat_id=chat_id,
         from_chat_id=movie.channel_id,
         message_id=movie.message_id,
         caption=caption,
-        reply_markup=get_share_keyboard(bot_username, movie.movie_code)
+        reply_markup=get_share_keyboard(bot_username, movie.movie_code, is_admin=admin, is_vip=movie.is_vip)
     )
 
 async def send_series_to_user(bot: Bot, chat_id: int, series, bot_username: str, user=None):
@@ -73,7 +75,7 @@ async def send_series_to_user(bot: Bot, chat_id: int, series, bot_username: str,
         )
         return
 
-    await increment_series_search_count(series.series_code)
+    fire_and_forget(increment_series_search_count(series.series_code))
     
     text = (
         f"📺 Serial: {series.title}\n\n"
@@ -140,6 +142,20 @@ async def check_and_prompt_subscription(message: Message, bot: Bot, state: FSMCo
     )
     return False
 
+async def _notify_admins_new_user(bot: Bot, user_id: int, full_name: str, username):
+    username_str = f" (@{username})" if username else ""
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(
+                chat_id=admin_id,
+                text=f"👥 **Yangi foydalanuvchi qo'shildi!**\n\n"
+                     f"👤 Ismi: {full_name}\n"
+                     f"🆔 ID: `{user_id}`{username_str}"
+            )
+        except Exception as e:
+            logger.error(f"Failed to send registration alert to admin {admin_id}: {e}")
+
+
 @user_router.message(Command("start"))
 async def cmd_start(message: Message, command: CommandObject, state: FSMContext, bot: Bot):
     # Check if the user exists in DB before creating them (to notify admin of new users)
@@ -153,19 +169,9 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext,
     
     # Notify admins if new user registered
     if not existing_user:
-        for admin_id in ADMIN_IDS:
-            try:
-                username_str = f" (@{message.from_user.username})" if message.from_user.username else ""
-                await bot.send_message(
-                    chat_id=admin_id,
-                    text=f"👥 **Yangi foydalanuvchi qo'shildi!**\n\n"
-                         f"👤 Ismi: {message.from_user.full_name}\n"
-                         f"🆔 ID: `{message.from_user.id}`{username_str}"
-                )
-            except Exception as e:
-                logger.error(f"Failed to send registration alert to admin {admin_id}: {e}")
-                
-    bot_info = await bot.get_me()
+        fire_and_forget(_notify_admins_new_user(bot, message.from_user.id, message.from_user.full_name, message.from_user.username))
+
+    bot_info = await bot.me()
     bot_username = bot_info.username
     
     args = command.args
@@ -244,7 +250,7 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext,
             "Salom {full_name}!\nKinobotga xush kelibsiz. Kino yoki serial kodini yuboring yoki nomi bo'yicha qidiring."
         )
         msg_text = start_tpl.replace("{full_name}", message.from_user.full_name)
-        await message.answer(msg_text, reply_markup=get_main_keyboard())
+        await message.answer(msg_text, reply_markup=get_main_keyboard(is_admin_user(message.from_user.id)))
     else:
         await check_and_prompt_subscription(message, bot, state)
 
@@ -349,13 +355,14 @@ async def show_profile_menu(message: Message, bot: Bot, state: FSMContext):
     )
 
 @user_router.message(F.text.in_(["👥 Referal", "Referal", "/ref", "/referral"]))
+@user_router.message(Command("ref", "referral"))
 async def show_referral_menu(message: Message, bot: Bot, state: FSMContext):
     is_subbed = await check_and_prompt_subscription(message, bot, state)
     if not is_subbed:
         return
         
     user_id = message.from_user.id
-    bot_info = await bot.get_me()
+    bot_info = await bot.me()
     bot_username = bot_info.username
     ref_link = f"https://t.me/{bot_username}?start=ref_{user_id}"
     
@@ -384,19 +391,41 @@ async def show_help_menu(message: Message):
         "help_message",
         "ℹ️ Botdan foydalanish bo'yicha yo'riqnoma\n\n1. Kod orqali (masalan - 7 yoki 13)\n2. Nomi orqali ( Avatar, Titanik)\n3. Vip - hech qanaqa kanallarga obuna bolmasadan film tomosha qilish va qo\n4. Katalog - Barcha kinolarni sahifalab ko'rish uchun '🎬 Kinolar' bo'limiga bosing.\n\nReklama va takliflar uchun @Kinotimeadmin"
     )
-    await message.answer(help_text, reply_markup=get_main_keyboard())
+    await message.answer(help_text, reply_markup=get_main_keyboard(is_admin_user(message.from_user.id)))
 
 # --- DYNAMIC TEXT SEARCH (CODE OR FUZZY TITLE) ---
+def _menu_key(text: str) -> str:
+    """Tugma matnidan emoji va belgilarni olib tashlaydi: '👥 Referal' -> 'referal'."""
+    return "".join(ch for ch in text.lower() if ch.isascii() and ch.isalpha())
+
+
 @user_router.message(F.text)
 async def process_search(message: Message, bot: Bot, state: FSMContext):
+    query = message.text.strip()
+    if query.startswith("/"):
+        return  # noma'lum buyruqlarni kino deb qidirmaymiz
+
+    # Menyu tugmalari matni (emoji farqli bo'lsa ham) hech qachon kino qidiruviga tushmasin
+    key = _menu_key(query)
+    menu_handlers = {
+        "referal": show_referral_menu, "referral": show_referral_menu, "referallar": show_referral_menu,
+        "profil": show_profile_menu, "profile": show_profile_menu,
+        "kinolar": show_movies_menu, "seriallar": show_series_menu,
+        "vip": show_vip_menu,
+    }
+    if key in menu_handlers:
+        await menu_handlers[key](message, bot, state)
+        return
+    if key == "yordam":
+        await show_help_menu(message)
+        return
+
     is_subbed = await check_and_prompt_subscription(message, bot, state)
     if not is_subbed:
         return
         
-    await increment_daily_search()
-        
-    query = message.text.strip()
-    bot_info = await bot.get_me()
+    fire_and_forget(increment_daily_search())
+    bot_info = await bot.me()
     bot_username = bot_info.username
     
     if query.isdigit():

@@ -5,14 +5,15 @@ from aiogram.fsm.context import FSMContext
 from app.database import (
     get_movie_by_code, get_all_movies, get_movie_count, get_setting,
     get_or_create_user, get_series_by_code, increment_series_search_count, get_vip_plans,
-    get_combined_catalog, get_all_series, get_series_count, get_top_referrers, get_referral_count
+    get_combined_catalog, get_all_series, get_series_count, get_top_referrers, get_referral_count,
+    is_admin_user, get_vip_plan_by_id
 )
 from app.keyboards import (
     get_movie_list_keyboard, get_receipt_approval_keyboard,
     get_main_keyboard, get_join_channels_keyboard, get_user_vip_plans_keyboard,
     get_series_list_keyboard
 )
-from app.utils import check_user_subscription
+from app.utils import check_user_subscription, build_links_footer, apply_discount, fire_and_forget
 from app.states import VIPState
 from app.config import ADMIN_IDS
 
@@ -28,7 +29,7 @@ async def process_check_subscription(callback: CallbackQuery, state: FSMContext,
         data = await state.get_data()
         pending_code = data.get("pending_movie_code")
         
-        bot_info = await bot.get_me()
+        bot_info = await bot.me()
         bot_username = bot_info.username
         
         if pending_code:
@@ -74,7 +75,7 @@ async def process_check_subscription(callback: CallbackQuery, state: FSMContext,
             "🎉 A'zoligingiz tasdiqlandi! Botdan to'liq foydalanishingiz mumkin.",
             reply_markup=None
         )
-        await callback.message.answer("Menyudan bo'limni tanlang:", reply_markup=get_main_keyboard())
+        await callback.message.answer("Menyudan bo'limni tanlang:", reply_markup=get_main_keyboard(is_admin_user(user_id)))
         await state.clear()
     else:
         await callback.answer(
@@ -136,7 +137,7 @@ async def process_buy_vip(callback: CallbackQuery):
 @callback_router.callback_query(F.data.startswith("vip_plan_"))
 async def process_vip_plan_selection(callback: CallbackQuery, state: FSMContext):
     months = int(callback.data.replace("vip_plan_", ""))
-    await state.update_data(selected_vip_months=months)
+    await state.update_data(selected_vip_months=months, vip_renew_price=None)
     await state.set_state(VIPState.waiting_for_receipt)
     
     text = (
@@ -149,13 +150,42 @@ async def process_vip_plan_selection(callback: CallbackQuery, state: FSMContext)
     await callback.message.edit_text(text)
     await callback.answer()
 
+@callback_router.callback_query(F.data.startswith("vip_renew_"))
+async def process_vip_renew_selection(callback: CallbackQuery, state: FSMContext):
+    """VIP muddati tugayotgan foydalanuvchi chegirmali uzaytirish rejasini tanladi."""
+    plan_id = int(callback.data.replace("vip_renew_", ""))
+    plan = await get_vip_plan_by_id(plan_id)
+    if not plan:
+        await callback.answer("❌ Ushbu tarif endi mavjud emas.", show_alert=True)
+        return
+    discount_str = await get_setting("vip_renew_discount", "20")
+    discount = int(discount_str) if discount_str.strip().isdigit() else 20
+    new_price = apply_discount(plan.price, discount) or plan.price
+
+    await state.update_data(selected_vip_months=plan.months, vip_renew_price=new_price)
+    await state.set_state(VIPState.waiting_for_receipt)
+    text = (
+        f"💳 **VIP uzaytirish: {plan.name}**\n"
+        f"💰 Narx: {plan.price} ➜ **{new_price}** (−{discount}% chegirma)\n\n"
+        f"💳 **Karta raqami:** `9860350142379998`\n"
+        f"👤 **Karta egasi:** Shohruhxon\n\n"
+        "To'lovni amalga oshirgach, **to'lov chekini** (rasm yoki hujjat shaklida) shu yerga yuboring.\n"
+        "Administratorlar to'lovni tekshirib, VIP obunangizni uzaytirib berishadi."
+    )
+    try:
+        await callback.message.edit_text(text)
+    except Exception:
+        await callback.message.answer(text)
+    await callback.answer()
+
+
 @callback_router.callback_query(F.data == "vip_back")
 async def process_vip_back(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     await callback.message.delete()
     await callback.message.answer(
         "Menyudan bo'limni tanlang:",
-        reply_markup=get_main_keyboard()
+        reply_markup=get_main_keyboard(is_admin_user(callback.from_user.id))
     )
     await callback.answer()
 
@@ -164,6 +194,7 @@ async def process_vip_back(callback: CallbackQuery, state: FSMContext):
 async def process_vip_receipt(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
     months = data.get("selected_vip_months", 1)
+    renew_price = data.get("vip_renew_price")
     
     await message.answer(
         "⏳ **To'lov cheki qabul qilindi!**\n\n"
@@ -179,6 +210,8 @@ async def process_vip_receipt(message: Message, state: FSMContext, bot: Bot):
                 f"🏷️ Username: @{message.from_user.username or 'yoq'}\n"
                 f"📅 Reja: {months} Oylik"
             )
+            if renew_price:
+                caption += f"\n💸 Chegirmali uzaytirish narxi: {renew_price}"
             
             if message.photo:
                 await bot.send_photo(
@@ -234,7 +267,7 @@ async def process_view_movie_user(callback: CallbackQuery, bot: Bot, state: FSMC
         await callback.answer()
         return
         
-    bot_info = await bot.get_me()
+    bot_info = await bot.me()
     bot_username = bot_info.username
     
     from app.handlers.user import send_movie_to_user
@@ -280,7 +313,7 @@ async def process_view_series_user(callback: CallbackQuery, bot: Bot, state: FSM
         await callback.answer()
         return
         
-    bot_info = await bot.get_me()
+    bot_info = await bot.me()
     bot_username = bot_info.username
     
     from app.handlers.user import send_series_to_user
@@ -328,8 +361,11 @@ async def process_view_episode(callback: CallbackQuery, bot: Bot):
     await callback.answer(f"{episode_number}-qism yuborilmoqda...")
     
     try:
-        await increment_series_search_count(series_code)
+        fire_and_forget(increment_series_search_count(series_code))
         caption = f"📺 {series.title} | {season_number}-fasl, {episode_number}-qism" if len(parts) > 2 else f"📺 {series.title} | {episode_number}-qism"
+        footer = await build_links_footer()
+        if footer:
+            caption += "\n\n" + footer
         await bot.copy_message(
             chat_id=callback.message.chat.id,
             from_chat_id=episode.channel_id,
@@ -445,7 +481,7 @@ async def process_close_movies(callback: CallbackQuery):
 @callback_router.callback_query(F.data == "open_referral_menu")
 async def process_open_referral_menu(callback: CallbackQuery, bot: Bot):
     user_id = callback.from_user.id
-    bot_info = await bot.get_me()
+    bot_info = await bot.me()
     bot_username = bot_info.username
     ref_link = f"https://t.me/{bot_username}?start=ref_{user_id}"
     
